@@ -162,6 +162,73 @@ class EventOut(BaseModel):
     created_at: str
 
 
+class ReturnAuditIn(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"ticket_id": 1, "room_code": "101"}},
+    )
+
+    ticket_id: int = Field(gt=0, description="已核销单号")
+    room_code: str | None = Field(default=None, min_length=1, description="该单内的房号")
+    room: str | None = Field(default=None, min_length=1, description="room_code 的等价别名")
+
+    def resolved_room(self) -> str:
+        code = self.room_code or self.room
+        if not code:
+            raise ValueError("需要 room_code（或 room）指定单内房号")
+        return code
+
+
+class OtherSideOut(BaseModel):
+    endpoint: str = Field(description="触发门在「另一侧」的端点房号")
+    rooms: list[str] = Field(description="开门前该侧经当时开门连通的全部房间")
+    pending_rooms: list[str] = Field(description="开门前该侧仍处于待巡的房间")
+
+
+class ReturnCauseOut(BaseModel):
+    door_id: int = Field(description="触发返巡的门号")
+    event_seq: int = Field(description="触发开门那笔入账的入账序号（events.seq）")
+    trigger_kind: str = Field(
+        description="触发账目类型：setup（批量录入）/ door_added（新增门）/ door_state_changed（门况变化）"
+    )
+    batch_index: int | None = Field(
+        description="一笔录入含多扇打开的门时，触发门在录入顺序中的下标（从 0 开始）；非批量账目为 null"
+    )
+    door_room_a: str
+    door_room_b: str
+    triggered_at: str | None = Field(description="触发账目入账时间")
+    other_side: OtherSideOut
+    other_side_pending_rooms: list[str] = Field(
+        description="开门前另一侧有哪些房间待巡（与 other_side.pending_rooms 相同，便于直接取用）"
+    )
+    message: str
+
+
+class ReturnAuditOut(BaseModel):
+    ticket_id: int
+    room_code: str
+    status: str = Field(
+        description="returned_pending=已查到核销后首次返巡原因；not_returned=截至查账快照尚未返巡"
+    )
+    returned: bool
+    cached: bool = Field(
+        description="true=命中已查明的缓存结论，未重扫旧账；false=本次现场重放账目得出"
+    )
+    snapshot_seq: int = Field(description="本次查账截止的入账序号，只含查账开始时已入账记录")
+    completion_seq: int | None = Field(description="该单核销账目的入账序号")
+    room_status_at_snapshot: str | None = Field(
+        description="查账快照重放末态中该房状态（pending/cleared）"
+    )
+    # 平铺关键字段，方便直接取用；结构化明细见 cause。
+    door_id: int | None = Field(default=None, description="触发返巡的门号（同 cause.door_id）")
+    event_seq: int | None = Field(default=None, description="触发开门的入账序号（同 cause.event_seq）")
+    other_side_pending_rooms: list[str] = Field(
+        default_factory=list, description="开门前另一侧待巡房间（同 cause.other_side_pending_rooms）"
+    )
+    cause: ReturnCauseOut | None = Field(description="首次返巡原因；未返巡时为 null")
+    message: str
+
+
 # ---------------------------------------------------------------------- #
 # 应用装配
 # ---------------------------------------------------------------------- #
@@ -184,7 +251,14 @@ app = FastAPI(
         "值班员录入房间与门况；巡查员按房间号领取巡查单，单上列出当时"
         "经开门相通的整片房间；走完凭单号核销。范围一旦变动，未完成单"
         "立即作废，即使恢复原样也要重新领单。各组可同时上报门况与巡查"
-        "结果，以入账先后为准。"
+        "结果，以入账先后为准。\n\n"
+        "新增「返巡查账」：房间核销后又被列为待巡时，用 "
+        "`GET /api/tickets/{ticket_id}/return-audit?room_code=房号` "
+        "查该房核销后第一次转回待巡是哪次开门引起的——回包给出门号、"
+        "入账序号，以及开门前另一侧仍待巡的房间；一笔录入多扇开门时按"
+        "录入顺序取最先触发的门；尚未返巡会直接说明；查明后结论落库，"
+        "重查不再重扫旧账，后续再核销或开关门也不改变当初原因。每次查账"
+        "只认查账开始时已入账的记录，查账期间的新入账不影响本次结论。"
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -359,6 +433,72 @@ def events(
     request: Request, limit: Annotated[int, Query(ge=1, le=1000)] = 100
 ) -> list[dict]:
     return svc(request).list_events(limit)
+
+
+# ---------------------------------------------------------------------- #
+# 返巡查账：已核销房间又被列为待巡，查是哪次开门引起的
+# ---------------------------------------------------------------------- #
+def _resolve_room_code(room_code: str | None, room: str | None) -> str:
+    code = room_code or room
+    if not code:
+        raise DutyError(422, "missing_room", "需要 room_code（或 room）查询参数指定单内房号")
+    return code
+
+
+@app.get(
+    "/api/tickets/{ticket_id}/return-audit",
+    response_model=ReturnAuditOut,
+    tags=["返巡查账"],
+    summary="凭已核销单号+单内房号，查核销后第一次转回待巡的开门原因",
+)
+@app.get(
+    "/api/tickets/{ticket_id}/return-reason",
+    response_model=ReturnAuditOut,
+    tags=["返巡查账"],
+    summary="返巡查账别名（同 /api/tickets/{ticket_id}/return-audit）",
+)
+def audit_ticket_room_return(
+    request: Request,
+    ticket_id: Annotated[int, Path(gt=0, description="已核销单号")],
+    room_code: Annotated[str | None, Query(min_length=1, description="该单内的房号")] = None,
+    room: Annotated[str | None, Query(min_length=1, description="room_code 的等价别名")] = None,
+) -> dict:
+    return svc(request).audit_room_return(ticket_id, _resolve_room_code(room_code, room))
+
+
+@app.get(
+    "/api/return-audit",
+    response_model=ReturnAuditOut,
+    tags=["返巡查账"],
+    summary="返巡查账（query 版：ticket_id + room_code/room）",
+)
+@app.get(
+    "/api/audit/room-return",
+    response_model=ReturnAuditOut,
+    tags=["返巡查账"],
+    summary="返巡查账别名（query 版，同 /api/return-audit）",
+)
+def audit_room_return_query(
+    request: Request,
+    ticket_id: Annotated[int, Query(gt=0, description="已核销单号")],
+    room_code: Annotated[str | None, Query(min_length=1, description="该单内的房号")] = None,
+    room: Annotated[str | None, Query(min_length=1, description="room_code 的等价别名")] = None,
+) -> dict:
+    return svc(request).audit_room_return(ticket_id, _resolve_room_code(room_code, room))
+
+
+@app.post(
+    "/api/return-audit",
+    response_model=ReturnAuditOut,
+    tags=["返巡查账"],
+    summary="返巡查账（body 版：{ticket_id, room_code}，room 亦可）",
+)
+def audit_room_return_body(payload: ReturnAuditIn, request: Request) -> dict:
+    try:
+        room_code = payload.resolved_room()
+    except ValueError as exc:
+        raise DutyError(422, "missing_room", str(exc)) from exc
+    return svc(request).audit_room_return(payload.ticket_id, room_code)
 
 
 @app.get("/healthz", include_in_schema=False)

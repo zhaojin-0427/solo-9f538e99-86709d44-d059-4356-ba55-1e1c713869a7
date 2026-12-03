@@ -59,6 +59,29 @@ CREATE TABLE IF NOT EXISTS events (
     payload    TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- 返巡查账结论缓存：(核销单号, 单内房号) 一旦查明「核销后第一次转回待巡」
+-- 的开门原因就落表，之后再核销/开关门或重查同一对键，都直接返回当初结论，
+-- 不再重扫账目。只缓存已查明（returned）的结论；尚未返巡不落表，下次重查
+-- 仍会按新的查账快照重扫。
+CREATE TABLE IF NOT EXISTS return_audit_findings (
+    ticket_id                INTEGER NOT NULL REFERENCES tickets(id),
+    room_code                TEXT NOT NULL REFERENCES rooms(code),
+    completion_seq           INTEGER NOT NULL,
+    door_id                  INTEGER NOT NULL,
+    event_seq                INTEGER NOT NULL,
+    trigger_kind             TEXT NOT NULL,
+    batch_index              INTEGER,
+    door_room_a              TEXT NOT NULL,
+    door_room_b              TEXT NOT NULL,
+    triggered_at             TEXT,
+    other_side_endpoint      TEXT NOT NULL,
+    other_side_rooms         TEXT NOT NULL,
+    other_side_pending_rooms TEXT NOT NULL,
+    snapshot_seq             INTEGER NOT NULL,
+    created_at               TEXT NOT NULL,
+    PRIMARY KEY (ticket_id, room_code)
+);
 """
 
 
